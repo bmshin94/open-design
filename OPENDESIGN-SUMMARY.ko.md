@@ -156,6 +156,9 @@ OpenAI · Anthropic · Google Gemini · Azure · Atlas Cloud · Ollama · LM Stu
 
 ### 🤖 B. Claude Code에 붙이기 (MCP)
 
+> ⚠️ 이 명령은 **전역(`--scope user`)으로 설치**되며, 툴 22개가 컨텍스트를 차지해 토큰을 소모한다.
+> scope 선택, 토큰 비용 실측, 프로젝트별로 끄는 법은 **[12. MCP 운영 가이드](#12-mcp-운영-가이드-scope--토큰-비용--프로젝트별-끄기)** 참고.
+
 ```bash
 od mcp install claude
 
@@ -591,7 +594,283 @@ ev.onmessage = (e) => setOutput(prev => prev + JSON.parse(e.data).delta);
 
 ---
 
-## 12. 한 줄 결론
+## 12. MCP 운영 가이드 (scope · 토큰 비용 · 프로젝트별 끄기)
+
+> 검증 환경: OpenDesign `1e7446c` + **Claude Code v2.1.356**.
+> 아래 내용은 추측이 아니라 소스에서 직접 확인한 것이며, 근거 파일·줄 번호를 함께 적었다.
+
+### 12.1 `od mcp install claude` 는 **전역** 설치다
+
+`apps/daemon/src/mcp-agent-install.ts:154`
+
+```js
+case 'claude':
+  return {
+    kind: 'cli',
+    bin: 'claude',
+    addArgv: [
+      'mcp', 'add', '--scope', 'user',   // ← 전역 고정
+      serverName,
+      ...envFlags(spec.env, '-e'),
+      '--', spec.command, ...spec.args,
+    ],
+    removeArgv: ['mcp', 'remove', '--scope', 'user', serverName],
+    getArgv: ['mcp', 'get', serverName],
+  };
+```
+
+- **`--scope user` 가 하드코딩**되어 있다 → 한 번 설치하면 모든 프로젝트에서 쓸 수 있다.
+- `od mcp install` 에는 **`--scope` 플래그가 없다**. 문자열 플래그는 `daemon-url`, `name` 뿐이고,
+  불리언은 `help` / `json` / `print` / `dry-run` / `uninstall` / `remove` 가 전부다.
+- 기본 서버 이름은 **`open-design`** (`apps/daemon/src/cli.ts:2506`), `--name` 으로 변경 가능.
+- `kind: 'cli'` 이므로 설정 파일을 직접 쓰지 않고 `claude mcp add` 를 대신 실행한다.
+  주석 원문: *"we shell out to it so we inherit the agent's merge/validation rules instead of
+  editing its config by hand"* → **기존 MCP 설정이 깨지지 않는다.**
+
+### 12.2 Claude Code 의 scope 3종류
+
+| scope | 적용 범위 | 저장 위치 | 비고 |
+|---|---|---|---|
+| `local` | 이 프로젝트 + 나만 | `~/.claude.json` (프로젝트별) | Claude Code 기본값 |
+| `project` | 이 프로젝트 + 팀 전체 | `.mcp.json` (git 커밋됨) | 팀 배포용 |
+| **`user`** | **내 모든 프로젝트** | `~/.claude.json` | **OpenDesign 설치 기본값** |
+
+**"전역"의 실제 범위 (주의):**
+
+| 범위 | 적용 |
+|---|:---:|
+| 다른 프로젝트 폴더 / 새 폴더 | ✅ |
+| 이미 실행 중이던 Claude Code 세션 | ❌ **재시작 필요** |
+| 다른 컴퓨터 | ❌ 각각 설치 |
+| Windows PowerShell ↔ WSL | ❌ 별개 환경, 각각 설치 |
+
+### 12.3 💸 토큰 비용 — 켜져 있기만 해도 자리를 차지한다
+
+MCP 서버는 "호출할 때만" 비용이 드는 게 아니다. **툴 정의가 세션 컨텍스트에 적재**되고,
+매 턴 함께 전송된다.
+
+```
+Claude Code 세션 시작
+    ↓
+MCP 서버 연결 → 툴 정의를 컨텍스트에 적재   ← 여기서 비용 발생
+    ↓
+매 턴마다 함께 전송 (프롬프트 캐싱으로 완화됨)
+```
+
+**OpenDesign MCP 서버 실측** (`apps/daemon/src/mcp.ts`):
+
+| 항목 | 값 |
+|---|---|
+| 노출 툴 개수 | **22개** |
+| 툴 정의 소스 크기 | 약 **20,900자** (521줄) |
+| 추정 토큰 | 대략 **5,000 ~ 7,000 토큰** |
+
+> 추정치다. 실제 전송되는 JSON 스키마는 소스와 형태가 달라 오차가 있다.
+
+노출되는 툴 22개:
+`collect_brief` · `confirm_brief` · `list_projects` · `get_active_context` · `get_artifact` ·
+`get_project` · `get_file` · `search_files` · `list_files` · `create_artifact` · `write_file` ·
+`delete_file` · `delete_project` · `create_project` · `list_skills` · `list_plugins` ·
+`start_vela_login` · `get_vela_login_status` · `start_run` · `get_run` · `cancel_run` · `list_agents`
+
+**완화 장치**
+
+1. **프롬프트 캐싱** — 툴 정의는 시스템 프롬프트 영역이라 캐싱된다. 첫 요청은 제값을 내지만
+   이후 턴은 훨씬 저렴해진다. 긴 세션일수록 체감 비용이 낮아진다.
+2. **Deferred tools** — 최신 Claude Code 는 MCP 툴의 **이름만 먼저 로드하고 스키마는 필요할 때**
+   가져온다. 비용이 크게 줄지만 버전에 따라 동작이 다를 수 있다.
+
+**직접 확인하는 법**
+
+```
+/context
+```
+
+Claude Code 안에서 실행하면 컨텍스트 사용량 내역이 나온다 (버전에 따라 없을 수 있음).
+
+### 12.4 방법 A — 처음부터 프로젝트 한정으로 설치
+
+`od mcp install` 로는 불가능하므로 `claude mcp add` 를 직접 실행한다.
+
+**1단계 — 등록할 내용 확인 (건너뛰지 말 것)**
+
+```bash
+od mcp install claude --print     # 사람이 읽기용
+od mcp install claude --json      # 기계가 읽기용
+```
+
+등록 내용은 설치 방식마다 다르다 (`apps/daemon/src/mcp-install-info.ts:94`):
+
+- `command` = Node 경로. **데스크탑 앱이면 Electron 바이너리 + `ELECTRON_RUN_AS_NODE=1`**
+- `args` = 사이드카 모드면 `[<cli경로>, 'mcp']`,
+  직접 실행이면 `[<cli경로>, 'mcp', '--daemon-url', 'http://127.0.0.1:<포트>']`
+
+> 사이드카 모드에서 `--daemon-url` 을 생략하는 이유: 스폰될 때마다 살아있는 URL 을
+> 클라이언트로 탐색해 **포트가 바뀌어도 살아남기** 위해서다.
+
+**2단계 — 원하는 scope 로 등록 (반드시 그 프로젝트 폴더 안에서)**
+
+```bash
+cd ~/내프로젝트
+
+# 나만, 이 프로젝트에서만
+claude mcp add --scope local open-design \
+  -- <1단계의 command> <1단계의 args...>
+
+# 팀 공유 (.mcp.json 으로 커밋됨)
+claude mcp add --scope project open-design \
+  -- <command> <args...>
+```
+
+정확한 플래그는 `claude mcp add --help` 로 확인할 것.
+
+### 12.5 방법 B — 전역 설치 후 특정 프로젝트에서만 끄기 ⭐
+
+`claude mcp list --help` 에 단서가 있다:
+
+> *"approved servers are health-checked unless **disabled for this project**"*
+
+관련 설정 키는 3개다:
+
+| 키 | 용도 |
+|---|---|
+| **`disabledMcpServers`** | 🎯 **모든 서버 대상, 프로젝트별로 끄기** |
+| `disabledMcpjsonServers` | `.mcp.json` 서버 승인 거부 |
+| `enabledMcpjsonServers` | `.mcp.json` 서버 승인 |
+
+**내부 동작 (Claude Code v2.1.356 번들에서 확인)**
+
+```js
+// 꺼져 있는지 확인
+function Ym1(A) {
+  return (XH().disabledMcpServers || []).includes(A)
+}
+
+// 토글
+function SM1(A, q) {
+  let Y = K.disabledMcpServers || [];
+  if (q) Y = Y.filter(z => z !== A);        // 켜기: 목록에서 제거
+  else if (!Y.includes(A)) Y = [...Y, A];   // 끄기: 목록에 추가
+}
+
+// 읽기 — 프로젝트 경로별로 분리된다
+function XH() {
+  let A = dQA();              // 현재 프로젝트 경로
+  let K = q.projects[A];      // projects[경로] 에서 읽음
+}
+```
+
+- 저장 위치는 **`~/.claude.json`** 의 **`projects[<프로젝트 절대경로>]`** 아래.
+- 끄면 **연결 자체를 끊는다** (`type: "disabled"` + 클라이언트 종료).
+  → 툴이 등록되지 않으므로 **토큰을 먹지 않는다.**
+
+**끄는 법 1 — `/mcp` 메뉴 (권장)**
+
+```
+cd ~/백엔드프로젝트
+claude
+```
+
+그다음 Claude Code 안에서 `/mcp` → 서버 목록에서 `open-design` → 끄기(disable).
+`/mcp` 가 위 토글 함수와 연결되어 있고, **그 프로젝트에만** 적용된다.
+
+**끄는 법 2 — `~/.claude.json` 직접 편집**
+
+```json
+{
+  "projects": {
+    "/Users/me/백엔드프로젝트": {
+      "disabledMcpServers": ["open-design"]
+    },
+    "/Users/me/디자인작업": {
+      "disabledMcpServers": []
+    }
+  }
+}
+```
+
+### 12.6 ⚠️ 함정 3가지
+
+**① `--uninstall` 은 `user` scope 만 지운다**
+
+`removeArgv: ['mcp', 'remove', '--scope', 'user', serverName]` 이므로:
+
+```bash
+od mcp install claude --uninstall          # ❌ 프로젝트 등록분은 안 지워짐
+claude mcp remove --scope local open-design # ✅ 직접 지워야 함
+```
+
+**② 경로(cwd) 기준이다**
+
+`claude` 를 **어느 폴더에서 실행했는지**가 키가 된다. 하위 폴더에서 실행하면 다른
+프로젝트로 인식될 수 있다.
+
+**③ 방법 B 는 opt-out 이라 "깜빡함" 리스크가 있다**
+
+전역 설치는 기본이 "켜짐"이므로, 새 프로젝트를 만들 때마다 꺼줘야 한다.
+깜빡하면 5,000~7,000 토큰이 그대로 나간다.
+
+**중복 등록 방지** — 이미 전역으로 깔았다면 프로젝트 한정으로 바꾸기 전에 먼저 제거:
+
+```bash
+od mcp install claude --uninstall
+claude mcp list                      # 깨끗한지 확인
+# 그 다음 local scope 로 재등록
+```
+
+### 12.7 전략 비교 및 추천
+
+| | 🌍 전역 + 프로젝트별 끄기 | 🔒 `local` scope |
+|---|---|---|
+| 기본 상태 | **켜짐** (opt-out) | **꺼짐** (opt-in) |
+| 디자인 프로젝트에서 | 바로 사용 가능 | 등록 필요 |
+| 새 일반 프로젝트에서 | ⚠️ 꺼야 함 | ✅ 자동으로 안전 |
+| 깜빡했을 때 | 토큰 낭비 | 안전 |
+| 관리 편의 | `/mcp` 로 간단 | 등록이 번거로움 |
+
+| 사용 패턴 | 추천 |
+|---|---|
+| 디자인 작업이 주력 | 🌍 전역 + 필요 시 `/mcp` 로 끄기 |
+| 일반 코딩이 주력 | 🔒 `local` scope (구조적으로 안전) |
+| 팀에 세팅 배포 | 👥 `project` scope (`.mcp.json`) |
+| 판단이 어려우면 | 🌍 전역으로 시작 → 불편하면 전환 |
+
+**추천 셋업 — 디자인 전용 폴더**
+
+```bash
+mkdir ~/design-work && cd ~/design-work
+od mcp install claude --print
+claude mcp add --scope local open-design -- <command> <args...>
+claude mcp list
+```
+
+→ `~/design-work` 에서만 OD 툴 사용, 나머지 프로젝트는 토큰 0.
+
+### 12.8 전제조건 — 데몬이 떠 있어야 한다
+
+MCP 등록이 전역이어도, 실제로 작동하려면 `od` 데몬이 실행 중이어야 한다.
+
+```
+Claude Code → od (MCP stdio) → OpenDesign 데몬 → 프로젝트 / 파일 / 스킬
+                                      ↑
+                              꺼져 있으면 응답 불가
+```
+
+→ 데스크탑 앱을 켜두거나 `pnpm tools-dev` 로 데몬을 띄워둘 것.
+
+**확인 / 관리 명령어 모음**
+
+```bash
+claude mcp list                              # 등록 목록
+claude mcp get open-design                   # 상세 확인
+od mcp install claude --print                # 등록 내용 미리보기
+od mcp install claude --name my-design       # 서버 이름 변경
+od mcp install claude --uninstall            # 전역 등록 제거
+claude mcp remove --scope local open-design  # 프로젝트 등록 제거
+```
+
+---
+## 13. 한 줄 결론
 
 > **이건 곡괭이지 금이 아니다. 다만 남들보다 10배 빠른 곡괭이다.**
 >
